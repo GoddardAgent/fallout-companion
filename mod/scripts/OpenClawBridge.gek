@@ -1,0 +1,392 @@
+; ============================================================================
+; OpenClaw Bridge Script for Fallout: New Vegas
+; ============================================================================
+; This script runs on a quest and polls INI files to communicate with OpenClaw.
+; Requires: NVSE, JIP LN NVSE
+;
+; Files used:
+;   Data/config/openclaw/gamestate.ini  - Written by mod (game state)
+;   Data/config/openclaw/commands.ini   - Read by mod (agent commands)
+; ============================================================================
+
+ScriptName OpenClawBridgeScript
+
+; === Configuration ===
+float fPollInterval			; How often to poll (seconds)
+float fTimer				; Current timer
+
+; === State tracking ===
+int iInitialized
+int iEnabled
+ref rCompanion				; Reference to our companion NPC
+
+; === String variables (NVSE) ===
+string_var svCommand
+string_var svParam1
+string_var svParam2
+string_var svCombatMode
+string_var svTemp
+
+; === INI paths ===
+string_var svStateFile
+string_var svCommandFile
+
+; ============================================================================
+; INITIALIZATION
+; ============================================================================
+
+Begin MenuMode
+	if iInitialized == 0
+		; Set defaults
+		set fPollInterval to 10.0
+		set fTimer to 0.0
+		set iEnabled to 1
+		
+		; Set file paths
+		let svStateFile := "openclaw/gamestate.ini"
+		let svCommandFile := "openclaw/commands.ini"
+		
+		; Find companion - adjust this to your companion's ref
+		; For testing, we'll use the player's current companion
+		set rCompanion to GetPlayerTeammateRef 0
+		
+		set iInitialized to 1
+		
+		; Debug message
+		PrintToConsole "OpenClaw Bridge initialized"
+	endif
+End
+
+; ============================================================================
+; MAIN LOOP
+; ============================================================================
+
+Begin GameMode
+	; Skip if disabled or no companion
+	if iEnabled == 0
+		return
+	endif
+	
+	if rCompanion == 0
+		; Try to find companion again
+		set rCompanion to GetPlayerTeammateRef 0
+		if rCompanion == 0
+			return
+		endif
+	endif
+	
+	; Update timer
+	set fTimer to fTimer + GetSecondsPassed
+	
+	; Poll every N seconds
+	if fTimer >= fPollInterval
+		; === WRITE GAME STATE ===
+		call OCWriteGameState
+		
+		; === READ COMMANDS ===
+		call OCReadCommands
+		
+		; Reset timer
+		set fTimer to 0.0
+	endif
+End
+
+; ============================================================================
+; WRITE GAME STATE TO INI
+; ============================================================================
+
+Begin Function {OCWriteGameState}
+	float fPlayerHealth
+	float fPlayerMaxHealth
+	float fPlayerX
+	float fPlayerY
+	float fPlayerZ
+	float fCompHealth
+	float fCompX
+	float fCompY
+	float fCompZ
+	int iInCombat
+	string_var svCell
+	string_var svWeapon
+	ref rWeapon
+	ref rCell
+	
+	; --- Player State ---
+	set fPlayerHealth to Player.GetAV Health
+	set fPlayerMaxHealth to Player.GetBaseAV Health
+	set fPlayerX to Player.GetPos X
+	set fPlayerY to Player.GetPos Y
+	set fPlayerZ to Player.GetPos Z
+	
+	set rCell to Player.GetParentCell
+	let svCell := GetName rCell
+	
+	set rWeapon to Player.GetEquippedObject 5  ; Weapon slot
+	if rWeapon
+		let svWeapon := GetName rWeapon
+	else
+		let svWeapon := "None"
+	endif
+	
+	set iInCombat to Player.IsInCombat
+	
+	; Write player section
+	SetINIFloat "Player:health" fPlayerHealth $svStateFile
+	SetINIFloat "Player:maxHealth" fPlayerMaxHealth $svStateFile
+	SetINIFloat "Player:x" fPlayerX $svStateFile
+	SetINIFloat "Player:y" fPlayerY $svStateFile
+	SetINIFloat "Player:z" fPlayerZ $svStateFile
+	SetINIString "Player:cell" $svCell $svStateFile
+	SetINIString "Player:weapon" $svWeapon $svStateFile
+	SetINIFloat "Player:caps" (Player.GetItemCount YOURMODHERE.caps) $svStateFile  ; Adjust form
+	
+	; --- Companion State ---
+	set fCompHealth to rCompanion.GetAV Health
+	set fCompX to rCompanion.GetPos X
+	set fCompY to rCompanion.GetPos Y
+	set fCompZ to rCompanion.GetPos Z
+	
+	SetINIFloat "Companion:health" fCompHealth $svStateFile
+	SetINIFloat "Companion:x" fCompX $svStateFile
+	SetINIFloat "Companion:y" fCompY $svStateFile
+	SetINIFloat "Companion:z" fCompZ $svStateFile
+	
+	; --- Context ---
+	SetINIFloat "Context:inCombat" iInCombat $svStateFile
+	SetINIFloat "Context:timestamp" GetSecondsPassed $svStateFile
+	
+	; --- Nearby Entities ---
+	; This is expensive - we do a simplified version
+	call OCWriteNearbyEntities
+End
+
+; ============================================================================
+; WRITE NEARBY ENTITIES
+; ============================================================================
+
+Begin Function {OCWriteNearbyEntities}
+	ref rRef
+	int iCount
+	int iIndex
+	float fDist
+	string_var svName
+	string_var svType
+	string_var svKey
+	
+	set iCount to 0
+	set iIndex to 0
+	
+	; Get actors in loaded cells near player (radius 2000 units)
+	; Using JIP's GetRefs function
+	array_var aRefs
+	let aRefs := GetRefs 43 0 0  ; 43 = actors, in loaded cells
+	
+	ForEach aRef <- aRefs
+		set rRef to aRef["value"]
+		
+		; Skip player and companion
+		if rRef != Player && rRef != rCompanion
+			set fDist to Player.GetDistance rRef
+			
+			; Only include nearby (within ~50 meters game distance)
+			if fDist < 2000
+				let svName := GetName rRef
+				
+				; Determine type
+				if rRef.GetIsCreature
+					let svType := "creature"
+				else
+					let svType := "npc"
+				endif
+				
+				; Write to INI
+				let svKey := "Nearby:entity" + $iCount + "_name"
+				SetINIString $svKey $svName $svStateFile
+				
+				let svKey := "Nearby:entity" + $iCount + "_type"
+				SetINIString $svKey $svType $svStateFile
+				
+				let svKey := "Nearby:entity" + $iCount + "_dist"
+				SetINIFloat $svKey fDist $svStateFile
+				
+				let svKey := "Nearby:entity" + $iCount + "_hostile"
+				SetINIFloat $svKey (rRef.GetDisposition Player < 0) $svStateFile
+				
+				set iCount to iCount + 1
+				
+				; Limit to 10 entities
+				if iCount >= 10
+					break
+				endif
+			endif
+		endif
+	Loop
+	
+	SetINIFloat "Nearby:count" iCount $svStateFile
+End
+
+; ============================================================================
+; READ AND EXECUTE COMMANDS
+; ============================================================================
+
+Begin Function {OCReadCommands}
+	; Read main command
+	let svCommand := GetINIString "Commands:action" $svCommandFile
+	
+	; Skip if empty
+	if sv_Length svCommand < 1
+		return
+	endif
+	
+	; Read parameters
+	let svParam1 := GetINIString "Commands:param1" $svCommandFile
+	let svParam2 := GetINIString "Commands:param2" $svCommandFile
+	let svCombatMode := GetINIString "Commands:combatMode" $svCommandFile
+	
+	; Debug
+	PrintToConsole "OpenClaw command: " + $svCommand
+	
+	; === BEHAVIOR COMMANDS ===
+	
+	if sv_Compare svCommand "follow" == 0
+		call OCDoFollow
+		
+	elseif sv_Compare svCommand "wait" == 0
+		call OCDoWait
+		
+	elseif sv_Compare svCommand "guard" == 0
+		call OCDoGuard
+		
+	elseif sv_Compare svCommand "travel" == 0
+		call OCDoTravel
+		
+	elseif sv_Compare svCommand "combat" == 0
+		call OCSetCombatMode
+		
+	elseif sv_Compare svCommand "say" == 0
+		call OCDoSay
+		
+	elseif sv_Compare svCommand "abort" == 0
+		rCompanion.RemoveScriptPackage
+		rCompanion.EvaluatePackage
+	endif
+	
+	; Clear command after processing
+	SetINIString "Commands:action" "" $svCommandFile
+	SetINIString "Commands:param1" "" $svCommandFile
+	SetINIString "Commands:param2" "" $svCommandFile
+End
+
+; ============================================================================
+; COMMAND HANDLERS
+; ============================================================================
+
+Begin Function {OCDoFollow}
+	; Remove any override package, return to default follow
+	rCompanion.RemoveScriptPackage
+	rCompanion.EvaluatePackage
+	
+	; Confirm
+	SetINIString "Status:current" "following" $svStateFile
+End
+
+Begin Function {OCDoWait}
+	; Add wait package
+	rCompanion.AddScriptPackage OCWaitHerePackage
+	rCompanion.EvaluatePackage
+	
+	SetINIString "Status:current" "waiting" $svStateFile
+End
+
+Begin Function {OCDoGuard}
+	; Add guard package (combat ready)
+	rCompanion.AddScriptPackage OCGuardHerePackage
+	rCompanion.EvaluatePackage
+	
+	SetINIString "Status:current" "guarding" $svStateFile
+End
+
+Begin Function {OCDoTravel}
+	; Move our travel marker to the destination
+	; svParam1 should be a marker reference or we use a lookup
+	
+	ref rDestMarker
+	
+	; For POC, we'll use predefined markers
+	; In full version, we'd have a lookup table
+	if sv_Compare svParam1 "goodsprings" == 0
+		set rDestMarker to GoodspringsMarkerREF
+	elseif sv_Compare svParam1 "primm" == 0
+		set rDestMarker to PrimmMarkerREF
+	elseif sv_Compare svParam1 "novac" == 0
+		set rDestMarker to NovacMarkerREF
+	elseif sv_Compare svParam1 "nipton" == 0
+		set rDestMarker to NiptonMarkerREF
+	else
+		; Unknown destination
+		PrintToConsole "Unknown destination: " + $svParam1
+		return
+	endif
+	
+	; Move our XMarker to that location
+	OCTravelTargetMarker.MoveTo rDestMarker
+	
+	; Add travel package
+	rCompanion.AddScriptPackage OCTravelToMarkerPackage
+	rCompanion.EvaluatePackage
+	
+	SetINIString "Status:current" "traveling" $svStateFile
+	SetINIString "Status:destination" $svParam1 $svStateFile
+End
+
+Begin Function {OCSetCombatMode}
+	; svParam1 = passive | defensive | aggressive
+	
+	if sv_Compare svParam1 "passive" == 0
+		rCompanion.SetCombatStyle OCPassiveCombat
+	elseif sv_Compare svParam1 "defensive" == 0
+		rCompanion.SetCombatStyle OCDefensiveCombat
+	elseif sv_Compare svParam1 "aggressive" == 0
+		rCompanion.SetCombatStyle OCAggressiveCombat
+	endif
+	
+	SetINIString "Status:combatMode" $svParam1 $svStateFile
+End
+
+Begin Function {OCDoSay}
+	; svParam1 = text to display (subtitle)
+	; For now, just show as message box / on-screen text
+	; Full version would trigger dialogue topic
+	
+	ShowMessage OCDynamicMessage $svParam1
+	
+	; Alternative: Print to console for testing
+	PrintToConsole "Companion says: " + $svParam1
+End
+
+; ============================================================================
+; NOTES FOR GECK SETUP
+; ============================================================================
+;
+; You need to create in the GECK:
+;
+; 1. PACKAGES (AI Packages):
+;    - OCWaitHerePackage: Sandbox package with tiny radius, no idles
+;    - OCGuardHerePackage: Guard package at current location
+;    - OCTravelToMarkerPackage: Travel package to OCTravelTargetMarker
+;
+; 2. COMBAT STYLES:
+;    - OCPassiveCombat: Flee, never attack
+;    - OCDefensiveCombat: Only attack if attacked
+;    - OCAggressiveCombat: Attack on sight
+;
+; 3. MARKERS:
+;    - OCTravelTargetMarker: XMarker we move to set travel destination
+;
+; 4. MESSAGES:
+;    - OCDynamicMessage: Message form with %s substitution for speech
+;
+; 5. MAP MARKER REFS (or look them up dynamically):
+;    - GoodspringsMarkerREF, PrimmMarkerREF, etc.
+;
+; ============================================================================
